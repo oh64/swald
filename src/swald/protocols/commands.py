@@ -170,9 +170,31 @@ class CommandHandler:
             return True
 
         if cmd == "autolink":
+            placeholder = None
+            try:
+                placeholder = await message.channel.send(
+                    f"{self.command_prefix}autolink: preparing the channel list…"
+                )
+            except Exception:
+                logger.debug(
+                    f"[{self.connection_id}] Could not send autolink placeholder"
+                )
             result = await self._cmd_autolink(room_id)
-            if result:
-                await self._send_response(message, result)
+            edited = False
+            if placeholder is not None and result:
+                try:
+                    await placeholder.edit(content=result)
+                    edited = True
+                except Exception:
+                    edited = False
+            if not edited:
+                if result:
+                    await self._send_response(message, result)
+                if placeholder is not None:
+                    try:
+                        await placeholder.delete()
+                    except Exception:
+                        pass
             return True
 
         if cmd == "confirm":

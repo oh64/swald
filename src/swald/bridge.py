@@ -631,11 +631,12 @@ class Bridge:
         for conn_id, channels in fetched:
             by_name: dict[str, int] = {}
             for ch in channels:
-                by_name[ch.name] = by_name.get(ch.name, 0) + 1
+                key = ch.name.casefold()
+                by_name[key] = by_name.get(key, 0) + 1
             mapping: dict[str, str] = {}
             for ch in channels:
                 label = f"`#{ch.name}`"
-                if by_name[ch.name] > 1:
+                if by_name[ch.name.casefold()] > 1:
                     label += f" (`…{ch.id[-4:]}`)"
                 mapping[ch.id] = label
             labels[conn_id] = mapping
@@ -684,9 +685,13 @@ class Bridge:
                     for ch_b in channels_b:
                         if not guild_ok(conn_b, ch_b):
                             continue
-                        if ch_a.name != ch_b.name:
+                        if ch_a.name.casefold() != ch_b.name.casefold():
                             continue
-                        if ch_a.category and ch_b.category and ch_a.category != ch_b.category:
+                        if (
+                            ch_a.category
+                            and ch_b.category
+                            and ch_a.category.casefold() != ch_b.category.casefold()
+                        ):
                             continue
 
                         existing = await self.database.get_matching_bridges(
@@ -733,24 +738,60 @@ class Bridge:
         for idx, (_, ca, ra, cb, rb) in enumerate(proposed):
             groups.setdefault(find((ca, ra)), []).append(idx)
 
+        components = [
+            [proposed[i] for i in groups[root]]
+            for root in sorted(groups, key=lambda r: min(groups[r]))
+        ]
+        self._pending_autolinks[bridge_id] = components
+
+        adjacency: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        for _, ca, ra, cb, rb in proposed:
+            adjacency.setdefault((ca, ra), []).append((cb, rb))
+            adjacency.setdefault((cb, rb), []).append((ca, ra))
+
         lines = []
-        bridge_no = 0
-        for root in sorted(groups, key=lambda r: min(groups[r])):
-            bridge_no += 1
+        for bridge_no, comp in enumerate(components, start=1):
             lines.append(f"\n**Bridge #{bridge_no}**")
-            for idx in groups[root]:
-                _, ca, ra, cb, rb = proposed[idx]
+
+            nodes = sorted(
+                {(ca, ra) for _, ca, ra, cb, rb in comp}
+                | {(cb, rb) for _, ca, ra, cb, rb in comp}
+            )
+            visited: set[tuple[str, str]] = set()
+            while len(visited) < len(nodes):
+                unvisited_nodes = [n for n in nodes if n not in visited]
+                current = min(
+                    unvisited_nodes,
+                    key=lambda n: len(
+                        [x for x in adjacency.get(n, []) if x not in visited]
+                    ),
+                )
+                chain = [current]
+                visited.add(current)
+                while True:
+                    nxt = next(
+                        (x for x in adjacency.get(current, []) if x not in visited),
+                        None,
+                    )
+                    if nxt is None:
+                        break
+                    chain.append(nxt)
+                    visited.add(nxt)
+                    current = nxt
                 lines.append(
-                    f"  {idx + 1}. {self._fmt_room(ca, ra, labels)}"
-                    f" <-> {self._fmt_room(cb, rb, labels)}"
+                    "  "
+                    + " <-> ".join(
+                        self._fmt_room(c, r, labels) for c, r in chain
+                    )
                 )
 
         return (
-            f"**{len(proposed)} channel(s) to link:**\n"
+            f"**{len(components)} bridge(s) to link** "
+            f"({len(proposed)} channel pair(s)):\n"
             + "\n".join(lines)
             + "\n\nRun"
             + f" `{self.prefix}confirm` to link all,"
-            + f" `{self.prefix}confirm 1-5 9` to link a selection,"
+            + f" `{self.prefix}confirm 1-3 5` to link bridges by number,"
             + f" or `{self.prefix}cancel` to abort."
         )
 
@@ -771,20 +812,25 @@ class Bridge:
                     if lo > hi:
                         lo, hi = hi, lo
                     if lo < 1 or hi > n:
-                        return f"Invalid selection `{token}`: pick numbers between 1 and {n}."
+                        return f"Invalid selection `{token}`: pick bridge numbers between 1 and {n}."
                     selected.update(range(lo - 1, hi))
                 elif token.isdigit():
                     i = int(token)
                     if not 1 <= i <= n:
-                        return f"Invalid selection `{token}`: pick numbers between 1 and {n}."
+                        return f"Invalid selection `{token}`: pick bridge numbers between 1 and {n}."
                     selected.add(i - 1)
                 else:
-                    return f"Invalid selection token `{token}`: use numbers or ranges like `1-5`."
+                    return f"Invalid selection token `{token}`: use numbers or ranges like `1-3`."
             if not selected:
                 return "Nothing selected."
-            proposed = [p for i, p in enumerate(pending) if i in selected]
+            proposed = [
+                pair
+                for i, component in enumerate(pending)
+                if i in selected
+                for pair in component
+            ]
         else:
-            proposed = pending
+            proposed = [pair for component in pending for pair in component]
 
         self._pending_autolinks.pop(bridge_id, None)
 
