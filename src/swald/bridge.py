@@ -927,8 +927,10 @@ class Bridge:
                 result = "This channel is not in any bridge."
             else:
                 bridge_id = bridges[0]
-                self._pending_autolinks.pop(bridge_id, None)
-                result = "Autolink cancelled."
+                if self._pending_autolinks.pop(bridge_id, None) is not None:
+                    result = "Autolink cancelled."
+                else:
+                    result = "No pending autolink to cancel."
 
         queue = self._from_queue(conn_id)
         if queue and result:
