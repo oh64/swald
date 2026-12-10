@@ -19,6 +19,7 @@ from swald.ipc import (
     WebhookMessageReceived,
 )
 from swald.protocols.commands import CommandHandler
+from swald.recent import RecentIds
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,7 @@ class StoatProtocol(CommandHandler):
         self.max_attachment_bridge = max_attachment_bridge
 
         self.bot = stoat.Client(token=token)
-        self._sent_message_ids: set[str] = set()
+        self._sent_message_ids = RecentIds()
 
         self.bot.on(stoat.MessageCreateEvent)(self._on_message_create)
         self.bot.on(stoat.MessageUpdateEvent)(self._on_message_update)

@@ -68,6 +68,10 @@ class CommandHandler:
             return True
         return content.startswith(self.command_prefix)
 
+    async def _room_link_error(self, message) -> str | None:
+        """Return an error message if this room cannot be bridged (None = OK). """
+        return None
+
     async def _send_response(self, message, content: str):
         try:
             await message.channel.send(content)
@@ -92,6 +96,12 @@ class CommandHandler:
 
         cmd = args[0].lower()
         room_id = str(message.channel.id)
+
+        if cmd in ("create", "join", "autolink"):
+            error = await self._room_link_error(message)
+            if error:
+                await self._send_response(message, error)
+                return True
 
         if cmd == "ping":
             result = await send_command(

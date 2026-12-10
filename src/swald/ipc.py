@@ -70,6 +70,22 @@ class TypingReceived:
 
 
 @dataclass
+class ThreadCreated:
+    connection_id: str
+    thread_id: str
+    name: str
+    parent_room_id: str
+    newly_created: bool = False
+    first_message: MessagePayload | None = None
+
+
+@dataclass
+class ThreadDeleted:
+    connection_id: str
+    thread_id: str
+
+
+@dataclass
 class CommandRequest:
     request_id: int
     command: str
@@ -95,6 +111,26 @@ class SendMessageResult:
     connection_id: str
     internal_id: str
     message_id: str | None
+
+
+# Bridge -> Protocol
+@dataclass
+class CreateThread:
+    request_id: int
+    internal_id: str
+    room_id: str
+    name: str
+    message: MessagePayload | None = None
+
+
+# Protocol -> Bridge
+@dataclass
+class CreateThreadResult:
+    request_id: int
+    connection_id: str
+    internal_id: str
+    thread_id: str | None
+    first_message_id: str | None = None
 
 
 @dataclass

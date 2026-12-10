@@ -66,6 +66,16 @@ async def patched_execute_webhook(
     if with_components is not None:
         params["with_components"] = int(with_components)
 
+    # Strip the "attachments" metadata array that discord.py auto-generates from the files
+    if multipart:
+        for p in multipart:
+            if p.get("name") == "payload_json":
+                data = json.loads(p["value"])
+                data.pop("attachments", None)
+                p["value"] = json.dumps(data)
+    elif payload is not None:
+        payload.pop("attachments", None)
+
     route = discord.http.Route(
         "POST",
         "/webhooks/{webhook_id}/{webhook_token}",

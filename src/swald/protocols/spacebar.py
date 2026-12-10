@@ -6,6 +6,7 @@ from typing import Any
 
 import aiohttp
 import discord
+from discord.utils import MISSING
 
 from swald.ipc import (
     AttachmentPayload,
@@ -21,6 +22,7 @@ from swald.ipc import (
 )
 from swald.patches.spacebar import SpacebarEndpoints, apply_compat_patch
 from swald.protocols.commands import CommandHandler
+from swald.recent import RecentIds
 
 logger = logging.getLogger(__name__)
 
@@ -49,13 +51,15 @@ class SpacebarProtocol(CommandHandler):
         self.bot = discord.Client(intents=intents)
         self._webhooks: dict[int, discord.Webhook] = {}
         self._webhook_user_ids: set[int] = set()
-        self._sent_message_ids: set[int] = set()
+        self._sent_message_ids = RecentIds()
 
         self.bot.event(self.on_ready)
         self.bot.event(self.on_message)
         self.bot.event(self.on_raw_message_delete)
         self.bot.event(self.on_raw_message_edit)
         self.bot.event(self.on_typing)
+        self.bot.event(self.on_thread_create)
+        self.bot.event(self.on_thread_delete)
 
     async def on_ready(self):
         bot_id = self.bot.user.id
@@ -76,7 +80,18 @@ class SpacebarProtocol(CommandHandler):
                     name=channel.name,
                     category=channel.category.name if channel.category else None,
                 ))
+            # No Spacebar Support yet
         return channels
+
+    async def _room_link_error(self, message) -> str | None:
+        channel = message.channel
+        if isinstance(channel, discord.Thread):
+            return (
+                "Threads cannot be bridged: Swald don't support Spacebar yet"
+                f"Link a regular channel instead (`{self.command_prefix}create` "
+                "in a text channel)."
+            )
+        return None
 
     async def _check_admin(self, message) -> bool:
         if not message.guild:
@@ -112,8 +127,18 @@ class SpacebarProtocol(CommandHandler):
             room_id=str(channel.id),
         ))
 
-    async def send_typing(self, room_id):
+    async def _resolve_channel(self, room_id: int | str):
+        """Look up a channel in cache, falling back to the API."""
         channel = self.bot.get_channel(int(room_id))
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(int(room_id))
+            except (discord.NotFound, discord.Forbidden):
+                return None
+        return channel
+
+    async def send_typing(self, room_id):
+        channel = await self._resolve_channel(room_id)
         if not channel:
             return
         await channel.trigger_typing()
@@ -121,7 +146,7 @@ class SpacebarProtocol(CommandHandler):
     async def on_raw_message_edit(self, payload):
         if payload.message_id in self._sent_message_ids:
             return
-        channel = self.bot.get_channel(payload.channel_id)
+        channel = await self._resolve_channel(payload.channel_id)
         if not channel:
             return
         try:
@@ -135,11 +160,19 @@ class SpacebarProtocol(CommandHandler):
         ))
 
     async def edit_message(self, room_id, message_id, content):
-        channel = self.bot.get_channel(int(room_id))
+        channel = await self._resolve_channel(room_id)
         if not channel:
             return
+        thread = channel if isinstance(channel, discord.Thread) else None
+        if thread:
+            channel = channel.parent
+        if channel is None:
+            return
         webhook = await self._get_webhook(channel)
-        await webhook.edit_message(int(message_id), content=content)
+        await webhook.edit_message(
+            int(message_id), content=content,
+            thread=thread if thread is not None else MISSING,
+        )
 
     async def on_raw_message_delete(self, payload):
         self.to_bridge.put(MessageDeleted(
@@ -148,7 +181,7 @@ class SpacebarProtocol(CommandHandler):
         ))
 
     async def delete_message(self, room_id: str, message_id: str):
-        channel = self.bot.get_channel(int(room_id))
+        channel = await self._resolve_channel(room_id)
         if not channel:
             return
         message = await channel.fetch_message(int(message_id))
@@ -212,7 +245,9 @@ class SpacebarProtocol(CommandHandler):
             ),
         ))
 
-    async def _get_webhook(self, channel: discord.TextChannel) -> discord.Webhook:
+    async def _get_webhook(
+        self, channel: discord.TextChannel | discord.ForumChannel
+    ) -> discord.Webhook:
         if channel.id in self._webhooks:
             return self._webhooks[channel.id]
         webhooks = await channel.webhooks()
@@ -227,9 +262,16 @@ class SpacebarProtocol(CommandHandler):
         return wh
 
     async def send_message(self, room_id: str, message, reply_to: str | None = None) -> str | None:
-        channel = self.bot.get_channel(int(room_id))
+        channel = await self._resolve_channel(room_id)
         if not channel:
             raise ValueError(f"Channel {room_id} not found")
+
+        thread = None
+        if isinstance(channel, discord.Thread):
+            thread = channel
+            channel = channel.parent
+        if channel is None:
+            raise ValueError(f"Parent channel of thread {room_id} not found")
         webhook = await self._get_webhook(channel)
 
         files = []
@@ -279,6 +321,8 @@ class SpacebarProtocol(CommandHandler):
             "files": files if files else None,
             "message_reference": message_reference,
         }
+        if thread is not None:
+            send_kwargs["thread"] = thread
         if content:
             send_kwargs["content"] = content
 
@@ -286,6 +330,17 @@ class SpacebarProtocol(CommandHandler):
         if sent_message:
             self._sent_message_ids.add(sent_message.id)
             return str(sent_message.id)
+        return None
+
+    async def on_thread_create(self, thread):
+        # No Spacebar support yet
+        pass
+
+    async def on_thread_delete(self, thread):
+        pass
+
+    async def create_thread(self, room_id: str, name: str, message):
+        # No Spacebar support yet
         return None
 
     async def start(self):

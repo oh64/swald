@@ -59,23 +59,36 @@ def load_config(path: str = "swald.yml") -> Config:
     config = Config(
         command_prefix=data.get("command-prefix", "!bridge "),
         max_attachment_bridge=max_attachment_bytes,
-        log_to_file=data.get("logToFile", True),
-        postgres_dsn=data.get("postgres") or os.environ.get("POSTGRESS_CONN"),
+        log_to_file=data.get("logToFile", False),
+        postgres_dsn=(
+            data.get("postgres")
+            or os.environ.get("POSTGRES_CONN")
+            or os.environ.get("POSTGRESS_CONN")
+        ),
     )
 
     for name, conn_data in data.get("connections", {}).items():
         if "type" not in conn_data:
             logger.warning(f"Connection '{name}' missing 'type' field, skipping")
             continue
-        if "token" not in conn_data:
-            logger.warning(f"Connection '{name}' missing 'token' field, skipping")
+        if "token" in conn_data:
+            token = conn_data["token"]
+        elif "tokenFile" in conn_data:
+            token_file = Path(conn_data["tokenFile"])
+            if not token_file.is_file():
+                raise FileNotFoundError(
+                    f"Connection '{name}': tokenFile not found: {token_file}"
+                )
+            token = token_file.read_text().strip()
+        else:
+            logger.warning(f"Connection '{name}' missing 'token' or 'tokenFile' field, skipping")
             continue
 
         config.connections.append(
             ConnectionConfig(
                 name=name,
                 type=conn_data["type"],
-                token=conn_data["token"],
+                token=token,
                 url=conn_data.get("url"),
                 api=conn_data.get("api"),
                 gateway=conn_data.get("gateway"),

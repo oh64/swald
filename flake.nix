@@ -171,7 +171,7 @@
               inherit (connection) token;
             }
             // lib.optionalAttrs (connection.tokenFile != null) {
-              inherit (connection) tokenFile;
+              tokenFile = toString connection.tokenFile;
             }
             // lib.optionalAttrs (connection.url != null) {
               inherit (connection) url;
@@ -298,6 +298,9 @@
 
                 User = cfg.user;
                 Group = cfg.group;
+
+                StateDirectory = "swald";
+                WorkingDirectory = "/var/lib/swald";
 
                 Restart = "on-failure";
                 RestartSec = 5;

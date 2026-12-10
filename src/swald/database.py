@@ -1,3 +1,5 @@
+import asyncio
+import contextvars
 import logging
 from contextlib import asynccontextmanager
 from typing import Any
@@ -29,6 +31,18 @@ CREATE TABLE IF NOT EXISTS message_links (
 CREATE INDEX IF NOT EXISTS idx_message_links_source
     ON message_links(connection_id, message_id);
 
+CREATE TABLE IF NOT EXISTS thread_links (
+    bridge_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    linked_connection_id TEXT NOT NULL,
+    linked_thread_id TEXT NOT NULL,
+    PRIMARY KEY (connection_id, thread_id, linked_connection_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_links_source
+    ON thread_links(connection_id, thread_id);
+
 CREATE TABLE IF NOT EXISTS traversed_bridges (
     connection_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
@@ -49,6 +63,10 @@ CREATE TABLE IF NOT EXISTS temporary_codes (
 class SQLiteBackend:
     def __init__(self, path: str):
         self.path = path
+        self._lock = asyncio.Lock()
+        self._in_tx: contextvars.ContextVar[bool] = contextvars.ContextVar(
+            "swald_sqlite_in_tx", default=False
+        )
 
     async def connect(self):
         import aiosqlite
@@ -64,30 +82,50 @@ class SQLiteBackend:
     def _q(self, n: int) -> str:
         return ", ".join(["?"] * n)
 
+    @asynccontextmanager
+    async def _guard(self):
+        if self._in_tx.get():
+            yield
+            return
+        async with self._lock:
+            yield
+
     async def execute(self, sql: str, params: tuple = ()) -> Any:
-        return await self.db.execute(sql, params)
+        async with self._guard():
+            return await self.db.execute(sql, params)
 
     async def fetchone(self, sql: str, params: tuple = ()) -> tuple | None:
-        cursor = await self.db.execute(sql, params)
-        return await cursor.fetchone()
+        async with self._guard():
+            cursor = await self.db.execute(sql, params)
+            return await cursor.fetchone()
 
     async def fetchall(self, sql: str, params: tuple = ()) -> list[tuple]:
-        cursor = await self.db.execute(sql, params)
-        return await cursor.fetchall()
+        async with self._guard():
+            cursor = await self.db.execute(sql, params)
+            return await cursor.fetchall()
 
     async def execute_many(self, sql: str, params_list: list[tuple]):
-        await self.db.executemany(sql, params_list)
+        async with self._guard():
+            await self.db.executemany(sql, params_list)
 
     @asynccontextmanager
     async def transaction(self):
-        await self.db.execute("BEGIN IMMEDIATE")
-        try:
+        if self._in_tx.get():
             yield self.db
-        except Exception:
-            await self.db.execute("ROLLBACK")
-            raise
-        else:
-            await self.db.execute("COMMIT")
+            return
+        async with self._lock:
+            token = self._in_tx.set(True)
+            try:
+                await self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    yield self.db
+                except BaseException:
+                    await self.db.execute("ROLLBACK")
+                    raise
+                else:
+                    await self.db.execute("COMMIT")
+            finally:
+                self._in_tx.reset(token)
 
     def insert_ignore(self, table: str, columns: list[str], values: tuple) -> str:
         cols = ", ".join(columns)
@@ -115,6 +153,10 @@ class PostgresBackend:
         self.db: Any = None
         self._max_retries = 3
         self._retry_delay = 1.0
+        # TODO: Meh
+        self._tx_conn: "contextvars.ContextVar[Any]" = contextvars.ContextVar(
+            "swald_pg_tx_conn", default=None
+        )
 
     async def connect(self):
         import asyncpg
@@ -125,13 +167,13 @@ class PostgresBackend:
                     try:
                         await self.db.close()
                     except Exception as close_err:
-                        logger.debug(f"Error closing old connection: {close_err}")
-                self.db = await asyncpg.connect(self.dsn)
+                        logger.debug(f"Error closing old pool: {close_err}")
+                self.db = await asyncpg.create_pool(self.dsn)
                 for statement in SCHEMA.split(";"):
                     stmt = statement.strip()
                     if stmt:
                         await self.db.execute(stmt)
-                logger.info("PostgreSQL connected")
+                logger.info("PostgreSQL connected (pool)")
                 return
             except Exception as e:
                 logger.error(
@@ -149,12 +191,17 @@ class PostgresBackend:
     async def close(self):
         await self.db.close()
 
+    def _conn(self):
+        return self._tx_conn.get() or self.db
+
     async def execute(self, sql: str, params: tuple = ()) -> Any:
         for attempt in range(self._max_retries):
             try:
-                return await self.db.execute(sql, *params)
+                return await self._conn().execute(sql, *params)
             except Exception as e:
                 logger.warning(f"PostgreSQL execute failed: {e}")
+                if self._tx_conn.get() is not None:
+                    raise
                 if attempt < self._max_retries - 1:
                     await self._reconnect()
                 else:
@@ -163,9 +210,11 @@ class PostgresBackend:
     async def fetchone(self, sql: str, params: tuple = ()) -> tuple | None:
         for attempt in range(self._max_retries):
             try:
-                return await self.db.fetchrow(sql, *params)
+                return await self._conn().fetchrow(sql, *params)
             except Exception as e:
                 logger.warning(f"PostgreSQL fetchone failed: {e}")
+                if self._tx_conn.get() is not None:
+                    raise
                 if attempt < self._max_retries - 1:
                     await self._reconnect()
                 else:
@@ -174,9 +223,11 @@ class PostgresBackend:
     async def fetchall(self, sql: str, params: tuple = ()) -> list[tuple]:
         for attempt in range(self._max_retries):
             try:
-                return await self.db.fetch(sql, *params)
+                return await self._conn().fetch(sql, *params)
             except Exception as e:
                 logger.warning(f"PostgreSQL fetchall failed: {e}")
+                if self._tx_conn.get() is not None:
+                    raise
                 if attempt < self._max_retries - 1:
                     await self._reconnect()
                 else:
@@ -185,10 +236,12 @@ class PostgresBackend:
     async def execute_many(self, sql: str, params_list: list[tuple]):
         for attempt in range(self._max_retries):
             try:
-                await self.db.executemany(sql, params_list)
+                await self._conn().executemany(sql, params_list)
                 return
             except Exception as e:
                 logger.warning(f"PostgreSQL execute_many failed: {e}")
+                if self._tx_conn.get() is not None:
+                    raise
                 if attempt < self._max_retries - 1:
                     await self._reconnect()
                 else:
@@ -196,8 +249,13 @@ class PostgresBackend:
 
     @asynccontextmanager
     async def transaction(self):
-        async with self.db.transaction():
-            yield self.db
+        async with self.db.acquire() as conn:
+            token = self._tx_conn.set(conn)
+            try:
+                async with conn.transaction():
+                    yield conn
+            finally:
+                self._tx_conn.reset(token)
 
     def insert_ignore(self, table: str, columns: list[str], values: tuple) -> str:
         cols = ", ".join(columns)
@@ -366,16 +424,12 @@ class Database:
         room_id: str,
         expires_at: float,
     ):
-        sql = self.backend.upsert(
-            "temporary_codes",
-            ["code", "bridge_id", "connection_id", "room_id", "expires_at"],
+        await self.backend.execute(
+            "INSERT INTO temporary_codes "
+            "(code, bridge_id, connection_id, room_id, expires_at) "
+            "VALUES ($1, $2, $3, $4, $5)",
             (code, bridge_id, connection_id, room_id, expires_at),
-            ["code"],
-            ["bridge_id", "connection_id", "room_id", "expires_at"],
         )
-        await self.backend.execute(sql, (
-            code, bridge_id, connection_id, room_id, expires_at,
-        ))
 
     async def get_temporary_code(self, code: str) -> dict[str, Any] | None:
         row = await self.backend.fetchone(
@@ -440,6 +494,52 @@ class Database:
                 )
 
         return links
+
+    async def add_thread_link(
+        self,
+        connection_id: str,
+        thread_id: str,
+        bridge_id: str,
+        linked_connection_id: str,
+        linked_thread_id: str,
+    ):
+        sql = self.backend.insert_ignore(
+            "thread_links",
+            ["connection_id", "thread_id", "bridge_id",
+             "linked_connection_id", "linked_thread_id"],
+            (connection_id, thread_id, bridge_id,
+             linked_connection_id, linked_thread_id),
+        )
+        await self.backend.execute(sql, (
+            connection_id, thread_id, bridge_id,
+            linked_connection_id, linked_thread_id,
+        ))
+
+    async def get_thread_links(
+        self, connection_id: str, thread_id: str
+    ) -> list[dict[str, Any]]:
+        rows = await self.backend.fetchall(
+            "SELECT bridge_id, linked_connection_id, linked_thread_id "
+            "FROM thread_links "
+            "WHERE connection_id = $1 AND thread_id = $2",
+            (connection_id, thread_id),
+        )
+        return [
+            {
+                "bridge_id": row[0],
+                "linked_connection_id": row[1],
+                "linked_thread_id": row[2],
+            }
+            for row in rows
+        ]
+
+    async def remove_thread_links(self, connection_id: str, thread_id: str):
+        await self.backend.execute(
+            "DELETE FROM thread_links "
+            "WHERE (connection_id = $1 AND thread_id = $2) "
+            "OR (linked_connection_id = $1 AND linked_thread_id = $2)",
+            (connection_id, thread_id),
+        )
 
     async def create_bridge(
         self, bridge_id: str, connection_id: str, room_id: str

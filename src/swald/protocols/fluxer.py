@@ -1,3 +1,4 @@
+import asyncio
 import io
 import logging
 import re
@@ -15,11 +16,16 @@ from swald.ipc import (
     MessagePayload,
     MessageReceived,
     MessageReferencePayload,
+    ThreadCreated,
+    ThreadDeleted,
     TypingReceived,
     UserPayload,
     WebhookMessageReceived,
 )
+from swald.patches.fluxer import THREAD_TYPES
+from swald.patches.fluxer import Channel as FluxerChannel
 from swald.protocols.commands import CommandHandler
+from swald.recent import RecentIds
 
 logger = logging.getLogger(__name__)
 
@@ -42,13 +48,15 @@ class FluxerProtocol(CommandHandler):
         self.bot = fluxer.Bot(**bot_kwargs)
         self._webhooks: dict[str, fluxer.Webhook] = {}
         self._webhook_user_ids: set[int] = set()
-        self._sent_message_ids: set[int] = set()
+        self._sent_message_ids = RecentIds()
 
         self.bot.event(self.on_ready)
         self.bot.event(self.on_message)
         self.bot.event(self.on_message_delete)
         self.bot.event(self.on_message_edit)
         self.bot.event(self.on_typing_start)
+        self.bot.event(self.on_thread_create)
+        self.bot.event(self.on_thread_delete)
 
     async def on_ready(self):
         bot_id = self.bot.user.id
@@ -61,11 +69,22 @@ class FluxerProtocol(CommandHandler):
     async def list_channels(self) -> list[ChannelInfo]:
         channels = []
         for guild in self.bot.guilds:
-            for channel in guild.text_channels:
+            guild_channels = {
+                ch.id: ch for ch in self.bot.guild_channels(guild.id)
+            }
+            for channel in guild_channels.values():
+                if channel.type not in (
+                    fluxer.ChannelType.GUILD_TEXT,
+                    fluxer.ChannelType.GUILD_ANNOUNCEMENT,
+                ) and not channel.is_thread:
+                    continue
+                category = None
+                if channel.parent_id and channel.parent_id in guild_channels:
+                    category = guild_channels[channel.parent_id].name
                 channels.append(ChannelInfo(
                     id=str(channel.id),
                     name=channel.name,
-                    category=channel.category.name if channel.category else None,
+                    category=category,
                 ))
         return channels
 
@@ -128,11 +147,119 @@ class FluxerProtocol(CommandHandler):
             content=self.message_parsing(message.content),
         ))
 
-    async def edit_message(self, room_id, message_id, content):
-        webhook = await self._get_webhook(room_id)
-        if not webhook:
+    async def on_thread_create(self, channel, newly_created: bool = False):
+        logger.info(
+            f"[{self.connection_id}] Thread created: "
+            f"{channel.name} ({channel.id}) in {channel.parent_id}"
+        )
+        if not newly_created:
             return
-        await webhook.edit_message(int(message_id), content=content)
+        parent = self.bot.get_channel(int(channel.parent_id or 0))
+        if parent is None or not parent.is_forum:
+            return
+        await asyncio.sleep(1)
+        first_message = None
+        try:
+            messages = await channel.fetch_messages(limit=1)
+        except Exception:
+            logger.warning(
+                f"[{self.connection_id}] Could not fetch first message "
+                f"of new forum post {channel.id}"
+            )
+            messages = []
+        if messages:
+            msg = messages[0]
+            first_message = MessagePayload(
+                id=str(msg.id),
+                user=UserPayload(
+                    id=str(msg.author.id),
+                    name=msg.author.username,
+                    avatar_url=msg.author.avatar_url,
+                ),
+                reference=None,
+                content=self.message_parsing(msg.content),
+                attachments=[
+                    AttachmentPayload(
+                        id=str(a.id),
+                        filename=a.filename,
+                        url=a.url,
+                        size=a.size,
+                    )
+                    for a in msg.attachments
+                ],
+                room_id=str(channel.id),
+                connection_id=self.connection_id,
+            )
+        self.to_bridge.put(ThreadCreated(
+            connection_id=self.connection_id,
+            thread_id=str(channel.id),
+            name=channel.name or "forum post",
+            parent_room_id=str(channel.parent_id),
+            newly_created=True,
+            first_message=first_message,
+        ))
+
+    async def on_thread_delete(self, data):
+        self.to_bridge.put(ThreadDeleted(
+            connection_id=self.connection_id,
+            thread_id=str(data["id"]),
+        ))
+
+    async def create_thread(self, room_id: str, name: str, message) -> tuple[str, str | None] | None:
+        """Create a forum post (or a thread) in a room.
+
+        Returns (thread_id, first_message_id); first_message_id is set when
+        the first message was embedded into the post.
+        """
+        channel = self.bot.get_channel(int(room_id))
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(str(room_id))
+            except fluxer.NotFound:
+                raise ValueError(f"Channel {room_id} not found")
+
+        content_parts = []
+        if message is not None:
+            if message.content:
+                content_parts.append(message.content)
+            for a in message.attachments:
+                content_parts.append(f"{a.filename}: {a.url}")
+        content = "\n".join(content_parts)
+
+        if channel.is_forum:
+            payload = {
+                "name": (name or "forum post")[:100],
+                "message": {"content": content or name or "forum post"},
+            }
+            data = await self.bot._http.start_thread(channel.id, payload)
+            thread_id = data["id"]
+            first_message_id = (data.get("message") or {}).get("id")
+            self.bot._channels[int(thread_id)] = FluxerChannel.from_data(
+                {**data, "type": 11, "guild_id": str(channel.guild_id),
+                 "parent_id": str(channel.id)},
+                self.bot._http,
+            )
+            return thread_id, first_message_id
+
+        if channel.type in (fluxer.ChannelType.GUILD_TEXT,
+                            fluxer.ChannelType.GUILD_ANNOUNCEMENT):
+            data = await self.bot._http.start_thread(
+                channel.id, {"name": (name or "thread")[:100], "type": 11}
+            )
+            self.bot._channels[int(data["id"])] = FluxerChannel.from_data(
+                {**data, "guild_id": str(channel.guild_id),
+                 "parent_id": str(channel.id)},
+                self.bot._http,
+            )
+            return data["id"], None
+
+        return None
+
+    async def edit_message(self, room_id, message_id, content):
+        webhook, thread_id = await self._resolve_webhook(room_id)
+        await webhook.edit_message(
+            int(message_id), content=content, thread_id=thread_id
+        )
 
     async def on_message_delete(self, data):
         self.to_bridge.put(MessageDeleted(
@@ -158,7 +285,7 @@ class FluxerProtocol(CommandHandler):
                     reference=None,
                     content=self.message_parsing(message.content),
                     attachments=[],
-                    room_id=str(message.channel.id),
+                    room_id=str(message.channel_id),
                     connection_id=self.connection_id,
                 ),
             ))
@@ -172,7 +299,7 @@ class FluxerProtocol(CommandHandler):
         if message.referenced_message:
             reference = MessageReferencePayload(
                 connection_id=self.connection_id,
-                room_id=str(message.channel.id),
+                room_id=str(message.channel_id),
                 message_id=str(message.referenced_message.id),
             )
 
@@ -196,7 +323,7 @@ class FluxerProtocol(CommandHandler):
                     )
                     for a in message.attachments
                 ],
-                room_id=str(message.channel.id),
+                room_id=str(message.channel_id),
                 connection_id=self.connection_id,
             ),
         ))
@@ -215,10 +342,22 @@ class FluxerProtocol(CommandHandler):
         self._webhook_user_ids.add(wh.user.id)
         return wh
 
+    async def _resolve_webhook(self, room_id: str) -> tuple[fluxer.Webhook, int | str | None]:
+        """Return the webhook to use for a room, plus the thread_id to post in. """
+        channel = self.bot.get_channel(int(room_id))
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(str(room_id))
+            except fluxer.NotFound:
+                raise ValueError(f"Channel {room_id} not found")
+        if channel.is_thread:
+            webhook = await self._get_webhook(str(channel.parent_id))
+            return webhook, channel.id
+        webhook = await self._get_webhook(str(channel.id))
+        return webhook, None
+
     async def send_message(self, room_id: str, message, reply_to: str | None = None) -> str | None:
-        webhook = await self._get_webhook(room_id)
-        if not webhook:
-            raise ValueError(f"No webhook for channel {room_id}")
+        webhook, thread_id = await self._resolve_webhook(room_id)
 
         files = []
         extra_content_parts = []
@@ -259,6 +398,7 @@ class FluxerProtocol(CommandHandler):
                 "message_id": reply_to,
                 "channel_id": room_id,
             } if reply_to else None,
+            "thread_id": thread_id,
             "wait": True,
         }
         if content:

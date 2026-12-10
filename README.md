@@ -70,6 +70,14 @@ uv run swald
 
 Logs are printed to stdout by default. Enable file logging with `logToFile: true` in the config (logs are written to `logs/`).
 
+## Threads and forums
+
+On **Discord** and **Fluxer**, threads and forum channels are supported as rooms:
+
+- Threads (including forum posts) show up in channel listings and can be linked like regular channels.
+- When a **forum post** is created in a forum channel that belongs to a bridge, a matching post is created automatically on the other side and the two posts stay in sync (messages, replies).
+- Spacebar and Stoat do not support threads/forums yet; forum-related events are ignored there.
+
 ## Commands
 
 Commands are available inside any connected channel using the configured prefix (default `!bridge `).

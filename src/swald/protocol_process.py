@@ -10,6 +10,8 @@ from swald.ipc import (
     ChannelsList,
     CommandRequest,
     CommandResponse,
+    CreateThread,
+    CreateThreadResult,
     DeleteMessage,
     EditMessage,
     ListChannels,
@@ -59,7 +61,7 @@ async def send_command(
 
     try:
         return await asyncio.wait_for(future, timeout=timeout)
-    except (TimeoutError, asyncio.CancelledError):
+    except TimeoutError:
         return ""
     finally:
         pending.pop(request_id, None)
@@ -178,6 +180,31 @@ async def _listen_bridge(
 
             elif isinstance(item, DeleteMessage):
                 await protocol.delete_message(item.room_id, item.message_id)
+
+            elif isinstance(item, CreateThread):
+                creator = getattr(protocol, "create_thread", None)
+                thread_id = None
+                first_message_id = None
+                if creator is not None:
+                    result = await creator(
+                        item.room_id, item.name,
+                        _payload_to_message(item.message) if item.message else None,
+                    )
+                    if result:
+                        thread_id, first_message_id = result
+                else:
+                    logger.warning(
+                        f"[{connection_id}] Protocol has no create_thread support"
+                    )
+                protocol.to_bridge.put(CreateThreadResult(
+                    request_id=item.request_id,
+                    connection_id=connection_id,
+                    internal_id=item.internal_id,
+                    thread_id=str(thread_id) if thread_id else None,
+                    first_message_id=(
+                        str(first_message_id) if first_message_id else None
+                    ),
+                ))
 
             elif isinstance(item, ListChannels):
                 channels = await protocol.list_channels()

@@ -13,6 +13,8 @@ from swald.ipc import (
     ChannelsList,
     CommandRequest,
     CommandResponse,
+    CreateThread,
+    CreateThreadResult,
     DeleteMessage,
     EditMessage,
     ListChannels,
@@ -23,6 +25,8 @@ from swald.ipc import (
     SendMessage,
     SendMessageResult,
     SendTyping,
+    ThreadCreated,
+    ThreadDeleted,
     TypingReceived,
     UserPayload,
     WebhookMessageReceived,
@@ -34,9 +38,9 @@ CODE_EXPIRY_SECONDS = 300
 
 
 def _generate_code(length: int = 8) -> str:
-    import random
+    import secrets
     import string
-    return "".join(random.choices(string.ascii_uppercase + string.digits, k=length))
+    return "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(length))
 
 
 class Bridge:
@@ -47,6 +51,7 @@ class Bridge:
         self.protocol_from_queues: dict[str, multiprocessing.Queue] = {}
         self._send_counter = 0
         self._pending_sends: dict[int, asyncio.Future] = {}
+        self._pending_creates: dict[int, asyncio.Future] = {}
         self._pending_lists: dict[int, asyncio.Future] = {}
         self._deleted_message_ids: dict[str, float] = {}
         self._DELETED_MAX_SIZE = 10000
@@ -71,8 +76,14 @@ class Bridge:
     async def handle_event(self, event):
         if isinstance(event, SendMessageResult):
             self._resolve_send(event)
+        elif isinstance(event, CreateThreadResult):
+            self._resolve_create(event)
         elif isinstance(event, ChannelsList):
             self._resolve_list_channels(event)
+        elif isinstance(event, ThreadCreated):
+            await self._on_thread_created(event)
+        elif isinstance(event, ThreadDeleted):
+            await self._on_thread_deleted(event)
         elif isinstance(event, WebhookMessageReceived):
             await self._on_webhook_message(event)
         elif isinstance(event, MessageReceived):
@@ -85,6 +96,11 @@ class Bridge:
             await self._on_typing_received(event)
         elif isinstance(event, CommandRequest):
             await self._on_command(event)
+
+    def _resolve_create(self, event: CreateThreadResult):
+        future = self._pending_creates.pop(event.request_id, None)
+        if future and not future.done():
+            future.set_result((event.thread_id, event.first_message_id))
 
     def _resolve_send(self, event: SendMessageResult):
         future = self._pending_sends.pop(event.request_id, None)
@@ -172,6 +188,104 @@ class Bridge:
                         f"[bridge] Failed to download {attachment.filename}"
                     )
 
+    async def _on_thread_created(self, event: ThreadCreated):
+        if not event.newly_created:
+            return
+
+        logger.info(
+            f"[{event.connection_id}] New forum post: {event.name} "
+            f"({event.thread_id}) in {event.parent_room_id}"
+        )
+
+        if event.first_message and event.first_message.attachments:
+            await self._download_attachments(event.first_message.attachments)
+
+        matching_bridges = await self.database.get_matching_bridges(
+            event.connection_id, event.parent_room_id
+        )
+
+        for bridge_id in matching_bridges:
+            connections = await self.database.get_bridge_connections(bridge_id)
+
+            for target_conn_id, target_room_id in connections.items():
+                if target_conn_id == event.connection_id:
+                    continue
+
+                queue = self._from_queue(target_conn_id)
+                if not queue:
+                    logger.warning(
+                        f"[bridge] No from_queue for connection_id={target_conn_id}"
+                    )
+                    continue
+
+                self._send_counter += 1
+                request_id = self._send_counter
+                internal_id = uuid.uuid4().hex[:8]
+                loop = asyncio.get_event_loop()
+                future = loop.create_future()
+                self._pending_creates[request_id] = future
+
+                queue.put(CreateThread(
+                    request_id=request_id,
+                    internal_id=internal_id,
+                    room_id=target_room_id,
+                    name=event.name,
+                    message=event.first_message,
+                ))
+
+                try:
+                    thread_id, first_message_id = await asyncio.wait_for(
+                        future, timeout=20
+                    )
+                except TimeoutError:
+                    self._pending_creates.pop(request_id, None)
+                    logger.warning(
+                        f"[bridge] CreateThread {internal_id} "
+                        f"{event.connection_id}:{event.parent_room_id} -> "
+                        f"{target_conn_id}:{target_room_id}, Timeout"
+                    )
+                    continue
+
+                if not thread_id:
+                    logger.info(
+                        f"[bridge] CreateThread {internal_id} not supported "
+                        f"for {target_conn_id}:{target_room_id}"
+                    )
+                    continue
+
+                logger.info(
+                    f"[bridge] Linked forum post {internal_id} "
+                    f"{event.connection_id}:{event.thread_id} <-> "
+                    f"{target_conn_id}:{thread_id}"
+                )
+
+                await self.database.add_thread_link(
+                    event.connection_id, event.thread_id, bridge_id,
+                    target_conn_id, thread_id,
+                )
+                await self.database.add_thread_link(
+                    target_conn_id, thread_id, bridge_id,
+                    event.connection_id, event.thread_id,
+                )
+
+                # When the first message was embedded into the created post, link it and mark it traversed so it is not forwarded again
+                if event.first_message and first_message_id:
+                    await self.database.record_bridged_message(
+                        event.connection_id,
+                        event.first_message.id,
+                        bridge_id,
+                        target_conn_id,
+                        first_message_id,
+                    )
+
+    async def _on_thread_deleted(self, event: ThreadDeleted):
+        logger.info(
+            f"[{event.connection_id}] Thread deleted: {event.thread_id}"
+        )
+        await self.database.remove_thread_links(
+            event.connection_id, event.thread_id
+        )
+
     async def _on_message_received(self, event: MessageReceived):
         msg = event.message
 
@@ -191,6 +305,84 @@ class Bridge:
 
         if msg.attachments:
             await self._download_attachments(msg.attachments)
+
+        # Messages in a linked thread route through then thread links instead of the bridge rooms
+        thread_links = await self.database.get_thread_links(
+            event.connection_id, msg.room_id
+        )
+        if thread_links:
+            for link in thread_links:
+                if await self.database.has_been_traversed(
+                    event.connection_id, msg.id, link["bridge_id"]
+                ):
+                    continue
+
+                queue = self._from_queue(link["linked_connection_id"])
+                if not queue:
+                    logger.warning(
+                        f"[bridge] No from_queue for connection_id="
+                        f"{link['linked_connection_id']}"
+                    )
+                    continue
+
+                reply_to = None
+                if msg.reference:
+                    ref_links = await self.database.get_message_links(
+                        msg.reference.connection_id,
+                        msg.reference.message_id,
+                    )
+                    for ref_link in ref_links:
+                        if (
+                            ref_link["linked_connection_id"]
+                            == link["linked_connection_id"]
+                        ):
+                            reply_to = ref_link["linked_message_id"]
+                            break
+
+                self._send_counter += 1
+                request_id = self._send_counter
+                internal_id = uuid.uuid4().hex[:8]
+                loop = asyncio.get_event_loop()
+                future = loop.create_future()
+                self._pending_sends[request_id] = future
+
+                queue.put(SendMessage(
+                    request_id=request_id,
+                    internal_id=internal_id,
+                    room_id=link["linked_thread_id"],
+                    message=msg,
+                    reply_to=reply_to,
+                ))
+
+                try:
+                    sent_message_id = await asyncio.wait_for(
+                        future, timeout=15
+                    )
+                except TimeoutError:
+                    self._pending_sends.pop(request_id, None)
+                    logger.warning(
+                        f"[bridge] Queue {internal_id} thread link "
+                        f"{event.connection_id}:{msg.room_id} -> "
+                        f"{link['linked_connection_id']}:"
+                        f"{link['linked_thread_id']} - Timeout"
+                    )
+                    sent_message_id = None
+
+                if sent_message_id:
+                    logger.info(
+                        f"[bridge] Queue {internal_id} thread link "
+                        f"{event.connection_id}:{msg.room_id} -> "
+                        f"{link['linked_connection_id']}:"
+                        f"{link['linked_thread_id']}"
+                    )
+                    await self.database.record_bridged_message(
+                        event.connection_id,
+                        msg.id,
+                        link["bridge_id"],
+                        link["linked_connection_id"],
+                        sent_message_id,
+                    )
+            return
 
         matching_bridges = await self.database.get_matching_bridges(
             event.connection_id, msg.room_id
@@ -248,7 +440,7 @@ class Bridge:
                     sent_message_id = await asyncio.wait_for(
                         future, timeout=15
                     )
-                except (TimeoutError, asyncio.CancelledError):
+                except TimeoutError:
                     self._pending_sends.pop(request_id, None)
                     logger.warning(
                         f"[bridge] Queue {internal_id} "
@@ -419,7 +611,7 @@ class Bridge:
 
         try:
             return await asyncio.wait_for(future, timeout=10)
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError:
             self._pending_lists.pop(request_id, None)
             logger.warning(
                 f"[bridge] Timeout listing channels on {connection_id}"
@@ -496,8 +688,6 @@ class Bridge:
                 existing_b = await self.database.get_matching_bridges(conn_b, room_b)
 
                 if existing_a and existing_b:
-                    if existing_a[0] == existing_b[0]:
-                        continue
                     continue
 
                 target_bridge = existing_a[0] if existing_a else (
@@ -567,10 +757,13 @@ class Bridge:
             if not bridges:
                 result = f"This channel is not in any bridge. Use `{self.prefix}create` first."
             else:
-                code = event.args[0] if event.args else _generate_code()
-                expires_at = time.time() + CODE_EXPIRY_SECONDS
+                now = time.time()
+                await self.database.cleanup_expired_codes(now)
+                code = _generate_code()
+                while await self.database.get_temporary_code(code):
+                    code = _generate_code()
                 await self.database.add_temporary_code(
-                    code, bridges[0], conn_id, room_id, expires_at
+                    code, bridges[0], conn_id, room_id, now + CODE_EXPIRY_SECONDS
                 )
                 logger.info(f"[{conn_id}] Temporary code: {code} for bridge {bridges[0]}")
                 result = code
