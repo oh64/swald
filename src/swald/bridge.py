@@ -61,6 +61,38 @@ class Bridge:
         self._fuzzy_matches: list[dict] = []
         self._FUZZY_TTL = 100
         self._pending_errors: dict[str, asyncio.TimerHandle] = {}
+        self._own_thread_ids: dict[tuple[str, str], float] = {}
+        self._OWN_THREAD_TTL = 3600
+        self._recent_thread_creates: dict[tuple[str, str, str], float] = {}
+        self._RECENT_CREATE_TTL = 120
+
+    def _remember_own_thread(self, connection_id: str, thread_id: str) -> None:
+        now = time.monotonic()
+        self._own_thread_ids[(connection_id, str(thread_id))] = now
+        if len(self._own_thread_ids) > 10000:
+            cutoff = now - self._OWN_THREAD_TTL
+            self._own_thread_ids = {
+                key: ts for key, ts in self._own_thread_ids.items() if ts >= cutoff
+            }
+
+    def _is_own_thread(self, connection_id: str, thread_id: str) -> bool:
+        created_at = self._own_thread_ids.get((connection_id, str(thread_id)))
+        return (
+            created_at is not None
+            and created_at >= time.monotonic() - self._OWN_THREAD_TTL
+        )
+
+    def _is_pending_own_create(
+        self, connection_id: str, room_id: str, name: str
+    ) -> bool:
+        key = (connection_id, room_id, name.casefold())
+        deadline = self._recent_thread_creates.get(key)
+        if deadline is None:
+            return False
+        if deadline < time.monotonic():
+            self._recent_thread_creates.pop(key, None)
+            return False
+        return True
 
     def register_protocol_queue(
         self,
@@ -193,6 +225,32 @@ class Bridge:
         if not event.newly_created:
             return
 
+        if self._is_own_thread(event.connection_id, event.thread_id):
+            logger.info(
+                f"[{event.connection_id}] Ignoring forum post we created: "
+                f"{event.thread_id}"
+            )
+            return
+
+        if self._is_pending_own_create(
+            event.connection_id, event.parent_room_id, event.name
+        ):
+            self._remember_own_thread(event.connection_id, event.thread_id)
+            logger.info(
+                f"[{event.connection_id}] Ignoring echo of in-flight forum "
+                f"post we are creating: {event.name} ({event.thread_id})"
+            )
+            return
+
+        if await self.database.get_thread_links(
+            event.connection_id, event.thread_id
+        ):
+            logger.info(
+                f"[{event.connection_id}] Forum post {event.thread_id} is "
+                "already linked, ignoring"
+            )
+            return
+
         logger.info(
             f"[{event.connection_id}] New forum post: {event.name} "
             f"({event.thread_id}) in {event.parent_room_id}"
@@ -226,6 +284,20 @@ class Bridge:
                 future = loop.create_future()
                 self._pending_creates[request_id] = future
 
+                create_key = (
+                    target_conn_id, target_room_id, event.name.casefold()
+                )
+                self._recent_thread_creates[create_key] = (
+                    time.monotonic() + self._RECENT_CREATE_TTL
+                )
+                if len(self._recent_thread_creates) > 1000:
+                    now = time.monotonic()
+                    self._recent_thread_creates = {
+                        key: deadline
+                        for key, deadline in self._recent_thread_creates.items()
+                        if deadline >= now
+                    }
+
                 queue.put(CreateThread(
                     request_id=request_id,
                     internal_id=internal_id,
@@ -240,6 +312,7 @@ class Bridge:
                     )
                 except TimeoutError:
                     self._pending_creates.pop(request_id, None)
+                    self._recent_thread_creates.pop(create_key, None)
                     logger.warning(
                         f"[bridge] CreateThread {internal_id} "
                         f"{event.connection_id}:{event.parent_room_id} -> "
@@ -248,11 +321,14 @@ class Bridge:
                     continue
 
                 if not thread_id:
+                    self._recent_thread_creates.pop(create_key, None)
                     logger.info(
                         f"[bridge] CreateThread {internal_id} not supported "
                         f"for {target_conn_id}:{target_room_id}"
                     )
                     continue
+
+                self._remember_own_thread(target_conn_id, thread_id)
 
                 logger.info(
                     f"[bridge] Linked forum post {internal_id} "
@@ -674,6 +750,32 @@ class Bridge:
         proposed: list[tuple[str, str, str, str, str]] = []
         conn_ids = list(all_channels.keys())
 
+        parent: dict[tuple[str, str], tuple[str, str]] = {}
+        root_conns: dict[tuple[str, str], set[str]] = {}
+
+        def find(x: tuple[str, str]) -> tuple[str, str]:
+            parent.setdefault(x, x)
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def try_link(
+            node_a: tuple[str, str], conn_a: str,
+            node_b: tuple[str, str], conn_b: str,
+        ) -> bool:
+            ra, rb = find(node_a), find(node_b)
+            if ra == rb:
+                return False
+            conns_a = root_conns.get(ra, {conn_a})
+            conns_b = root_conns.get(rb, {conn_b})
+            if conns_a & conns_b:
+                return False
+            parent[rb] = ra
+            root_conns[ra] = conns_a | conns_b
+            root_conns.pop(rb, None)
+            return True
+
         for i, conn_a in enumerate(conn_ids):
             for conn_b in conn_ids[i + 1:]:
                 channels_a = all_channels[conn_a]
@@ -708,6 +810,12 @@ class Bridge:
                         if already_linked:
                             continue
 
+                        if not try_link(
+                            (conn_a, ch_a.id), conn_a,
+                            (conn_b, ch_b.id), conn_b,
+                        ):
+                            continue
+
                         proposed.append((
                             bridge_id, conn_a, ch_a.id, conn_b, ch_b.id
                         ))
@@ -719,20 +827,6 @@ class Bridge:
 
         conn_ids = sorted({c for _, ca, ra, cb, rb in proposed for c in (ca, cb)})
         labels = await self._room_labels(conn_ids)
-
-        parent: dict[tuple[str, str], tuple[str, str]] = {}
-
-        def find(x: tuple[str, str]) -> tuple[str, str]:
-            parent.setdefault(x, x)
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        for _, ca, ra, cb, rb in proposed:
-            ra_, rb_ = find((ca, ra)), find((cb, rb))
-            if ra_ != rb_:
-                parent[rb_] = ra_
 
         groups: dict[tuple[str, str], list[int]] = {}
         for idx, (_, ca, ra, cb, rb) in enumerate(proposed):
@@ -835,31 +929,52 @@ class Bridge:
         self._pending_autolinks.pop(bridge_id, None)
 
         created = 0
+        skipped = 0
         async with self.database.transaction():
             for bid, conn_a, room_a, conn_b, room_b in proposed:
                 existing_a = await self.database.get_matching_bridges(conn_a, room_a)
                 existing_b = await self.database.get_matching_bridges(conn_b, room_b)
 
                 if existing_a and existing_b:
+                    skipped += 1
                     continue
 
                 target_bridge = existing_a[0] if existing_a else (
                     existing_b[0] if existing_b else None
                 )
 
+                room_a_added = False
                 if not target_bridge:
                     target_bridge = str(uuid.uuid4())[:8]
                     await self.database.create_bridge_with_room(
                         target_bridge, conn_a, room_a
                     )
+                    room_a_added = True
 
                 if not existing_a:
+                    current = await self.database.get_room_id(target_bridge, conn_a)
+                    if current is not None and current != room_a:
+                        skipped += 1
+                        continue
+                if not existing_b:
+                    current = await self.database.get_room_id(target_bridge, conn_b)
+                    if current is not None and current != room_b:
+                        skipped += 1
+                        continue
+
+                if not existing_a and not room_a_added:
                     await self.database.add_room_to_bridge(target_bridge, conn_a, room_a)
                 if not existing_b:
                     await self.database.add_room_to_bridge(target_bridge, conn_b, room_b)
                 created += 1
 
-        return f"Linked {created} channel pair(s)."
+        result = f"Linked {created} channel pair(s)."
+        if skipped:
+            result += (
+                f" Skipped {skipped} pair(s): the target bridge already has"
+                " a different room for that connection."
+            )
+        return result
 
     async def _on_command(self, event: CommandRequest):
         cmd = event.command

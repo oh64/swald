@@ -18,6 +18,44 @@ apply()
 
 logger = logging.getLogger(__name__)
 
+_RESET = "\x1b[0m"
+_LEVEL_COLORS = {
+    logging.DEBUG: "\x1b[36m",  # cyan
+    logging.INFO: "\x1b[32m",  # green
+    logging.WARNING: "\x1b[33m",  # yellow
+    logging.ERROR: "\x1b[31m",  # red
+    logging.CRITICAL: "\x1b[1;31m",  # bold red
+}
+
+
+class _ColorFormatter(logging.Formatter):
+    def __init__(self, fmt: str = "%(levelname)s:%(name)s:%(message)s") -> None:
+        super().__init__(fmt)
+
+    def format(self, record: logging.LogRecord) -> str:
+        color = _LEVEL_COLORS.get(record.levelno)
+        if color is None:
+            return super().format(record)
+
+        copy = logging.makeLogRecord(record.__dict__)
+        copy.msg = f"{color}{record.getMessage()}{_RESET}"
+        copy.args = ()
+        copy.levelname = f"{color}{record.levelname}{_RESET}"
+        return super().format(copy)
+
+
+def _stream_supports_color(stream) -> bool:
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    force = os.environ.get("FORCE_COLOR")
+    if force not in (None, "", "0"):
+        return True
+    try:
+        return stream.isatty()
+    except AttributeError:
+        return False
+
+
 PROTOCOL_FACTORIES = {
     "discord": "swald.protocols.discord:DiscordProtocol",
     "fluxer": "swald.protocols.fluxer:FluxerProtocol",
@@ -38,7 +76,11 @@ async def main(config_path: str = "swald.yml") -> None:
 
     config = load_config(config_path)
 
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    stream_handler = logging.StreamHandler()
+    if _stream_supports_color(stream_handler.stream):
+        stream_handler.setFormatter(_ColorFormatter())
+
+    handlers: list[logging.Handler] = [stream_handler]
     if config.log_to_file:
         Path("logs").mkdir(exist_ok=True)
         handlers.insert(

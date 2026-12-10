@@ -170,37 +170,19 @@ class CommandHandler:
             return True
 
         if cmd == "autolink":
-            placeholder = None
-            try:
-                placeholder = await message.channel.send(
-                    f"{self.command_prefix}autolink: preparing the channel list…"
-                )
-            except Exception:
-                logger.debug(
-                    f"[{self.connection_id}] Could not send autolink placeholder"
-                )
-            result = await self._cmd_autolink(room_id)
-            edited = False
-            if placeholder is not None and result:
-                try:
-                    await placeholder.edit(content=result)
-                    edited = True
-                except Exception:
-                    edited = False
-            if not edited:
-                if result:
-                    await self._send_response(message, result)
-                if placeholder is not None:
-                    try:
-                        await placeholder.delete()
-                    except Exception:
-                        pass
+            await self._respond_with_placeholder(
+                message,
+                f"{self.command_prefix}autolink: preparing the channel list…",
+                self._cmd_autolink(room_id),
+            )
             return True
 
         if cmd == "confirm":
-            result = await self._cmd_confirm(room_id, args[1:])
-            if result:
-                await self._send_response(message, result)
+            await self._respond_with_placeholder(
+                message,
+                f"{self.command_prefix}confirm: linking channels…",
+                self._cmd_confirm(room_id, args[1:]),
+            )
             return True
 
         if cmd == "cancel":
@@ -210,6 +192,34 @@ class CommandHandler:
             return True
 
         return False
+
+    async def _respond_with_placeholder(
+        self, message, placeholder_text: str, result_coro
+    ) -> None:
+        """Send a "working…" message, then edit it with the final result. """
+        placeholder = None
+        try:
+            placeholder = await message.channel.send(placeholder_text)
+        except Exception:
+            logger.debug(
+                f"[{self.connection_id}] Could not send progress placeholder"
+            )
+        result = await result_coro
+        edited = False
+        if placeholder is not None and result:
+            try:
+                await placeholder.edit(content=result)
+                edited = True
+            except Exception:
+                edited = False
+        if not edited:
+            if result:
+                await self._send_response(message, result)
+            if placeholder is not None:
+                try:
+                    await placeholder.delete()
+                except Exception:
+                    pass
 
     async def _send_dm(self, user, content: str) -> bool:
         try:
