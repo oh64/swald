@@ -61,10 +61,17 @@ class StoatProtocol(CommandHandler):
                         category = cat.name
                 except stoat.NoData:
                     pass
+                guild = None
+                try:
+                    if channel.server:
+                        guild = channel.server.name
+                except Exception:
+                    pass
                 channels.append(ChannelInfo(
                     id=str(channel.id),
                     name=channel.name,
                     category=category,
+                    guild=guild,
                 ))
         return channels
 

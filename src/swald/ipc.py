@@ -162,6 +162,7 @@ class ChannelInfo:
     id: str
     name: str
     category: str | None = None
+    guild: str | None = None
 
 
 # Bridge -> Protocol (request channel list)

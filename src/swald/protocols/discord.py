@@ -71,6 +71,7 @@ class DiscordProtocol(CommandHandler):
                     id=str(channel.id),
                     name=channel.name,
                     category=channel.category.name if channel.category else None,
+                    guild=guild.name,
                 ))
             # TODO: Figure it out
             try:
@@ -83,6 +84,7 @@ class DiscordProtocol(CommandHandler):
                     id=str(thread.id),
                     name=thread.name,
                     category=parent.name if parent else None,
+                    guild=guild.name,
                 ))
         return channels
 

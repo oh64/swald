@@ -80,6 +80,7 @@ class SpacebarProtocol(CommandHandler):
                     id=str(channel.id),
                     name=channel.name,
                     category=channel.category.name if channel.category else None,
+                    guild=guild.name,
                 ))
             # No Spacebar Support yet
         return channels

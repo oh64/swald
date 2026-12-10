@@ -657,6 +657,19 @@ class Bridge:
             channels = await self._request_list_channels(conn_id_in_bridge)
             all_channels[conn_id_in_bridge] = channels
 
+        allowed_guilds: dict[str, set[str]] = {}
+        for conn_id_in_bridge, room_id in connections.items():
+            ch = next(
+                (c for c in all_channels[conn_id_in_bridge] if c.id == room_id),
+                None,
+            )
+            if ch and ch.guild:
+                allowed_guilds.setdefault(conn_id_in_bridge, set()).add(ch.guild)
+
+        def guild_ok(conn: str, ch: ChannelInfo) -> bool:
+            allowed = allowed_guilds.get(conn)
+            return not allowed or not ch.guild or ch.guild in allowed
+
         proposed: list[tuple[str, str, str, str, str]] = []
         conn_ids = list(all_channels.keys())
 
@@ -666,7 +679,11 @@ class Bridge:
                 channels_b = all_channels[conn_b]
 
                 for ch_a in channels_a:
+                    if not guild_ok(conn_a, ch_a):
+                        continue
                     for ch_b in channels_b:
+                        if not guild_ok(conn_b, ch_b):
+                            continue
                         if ch_a.name != ch_b.name:
                             continue
                         if ch_a.category and ch_b.category and ch_a.category != ch_b.category:

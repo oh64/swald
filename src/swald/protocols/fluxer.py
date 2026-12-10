@@ -86,6 +86,7 @@ class FluxerProtocol(CommandHandler):
                     id=str(channel.id),
                     name=channel.name,
                     category=category,
+                    guild=guild.name,
                 ))
         return channels
 
