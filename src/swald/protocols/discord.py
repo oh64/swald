@@ -100,6 +100,11 @@ class DiscordProtocol(CommandHandler):
             return True
         except discord.Forbidden:
             return False
+        except Exception as e:
+            logger.warning(
+                f"[{self.connection_id}] DM to user {user.id} failed: {e}"
+            )
+            return False
 
     def message_parsing(self, content: str) -> str:
         content = re.sub(

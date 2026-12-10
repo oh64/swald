@@ -48,6 +48,7 @@ class FluxerProtocol(CommandHandler):
         self.bot = fluxer.Bot(**bot_kwargs)
         self._webhooks: dict[str, fluxer.Webhook] = {}
         self._webhook_user_ids: set[int] = set()
+        self._perm_warns: dict[str, float] = {}
         self._sent_message_ids = RecentIds()
 
         self.bot.event(self.on_ready)
@@ -256,7 +257,11 @@ class FluxerProtocol(CommandHandler):
         return None
 
     async def edit_message(self, room_id, message_id, content):
-        webhook, thread_id = await self._resolve_webhook(room_id)
+        try:
+            webhook, thread_id = await self._resolve_webhook(room_id)
+        except fluxer.Forbidden as e:
+            await self._warn_webhook_perm(room_id, e)
+            raise
         await webhook.edit_message(
             int(message_id), content=content, thread_id=thread_id
         )
@@ -356,8 +361,34 @@ class FluxerProtocol(CommandHandler):
         webhook = await self._get_webhook(str(channel.id))
         return webhook, None
 
+    async def _warn_webhook_perm(self, channel_id: int | str, exc: Exception):
+        """Tell the channel why messages are not relayed.  """
+        import time
+
+        channel = self.bot.get_channel(int(channel_id))
+        now = time.monotonic()
+        if channel is None or now - self._perm_warns.get(str(channel_id), 0.0) < 600:
+            return
+        self._perm_warns[str(channel_id)] = now
+        logger.warning(
+            f"[{self.connection_id}] Missing permissions for webhooks in "
+            f"channel {channel_id}: {exc}"
+        )
+        try:
+            await channel.send(
+                "!! **swald** cannot relay messages from other platforms here: "
+                "I need the **Manage Webhooks** permission in this channel. "
+                "Ask a server admin to grant it."
+            )
+        except Exception:
+            pass
+
     async def send_message(self, room_id: str, message, reply_to: str | None = None) -> str | None:
-        webhook, thread_id = await self._resolve_webhook(room_id)
+        try:
+            webhook, thread_id = await self._resolve_webhook(room_id)
+        except fluxer.Forbidden as e:
+            await self._warn_webhook_perm(room_id, e)
+            raise
 
         files = []
         extra_content_parts = []

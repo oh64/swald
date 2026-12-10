@@ -52,6 +52,7 @@ class SpacebarProtocol(CommandHandler):
         self._webhooks: dict[int, discord.Webhook] = {}
         self._webhook_user_ids: set[int] = set()
         self._sent_message_ids = RecentIds()
+        self._perm_warns: dict[int, float] = {}
 
         self.bot.event(self.on_ready)
         self.bot.event(self.on_message)
@@ -106,6 +107,12 @@ class SpacebarProtocol(CommandHandler):
             await user.send(content)
             return True
         except discord.Forbidden:
+            return False
+        except Exception as e:
+            # TODO: Fix spacebar
+            logger.warning(
+                f"[{self.connection_id}] DM to user {user.id} failed: {e}"
+            )
             return False
 
     def message_parsing(self, content: str) -> str:
@@ -168,7 +175,12 @@ class SpacebarProtocol(CommandHandler):
             channel = channel.parent
         if channel is None:
             return
-        webhook = await self._get_webhook(channel)
+        try:
+            webhook = await self._get_webhook(channel)
+        except discord.HTTPException as e:
+            if getattr(e, "code", None) == 50013 or getattr(e, "status", None) == 403:
+                await self._warn_webhook_perm(channel, e)
+            raise
         await webhook.edit_message(
             int(message_id), content=content,
             thread=thread if thread is not None else MISSING,
@@ -261,6 +273,27 @@ class SpacebarProtocol(CommandHandler):
         self._webhook_user_ids.add(wh.user.id)
         return wh
 
+    async def _warn_webhook_perm(self, channel, exc: Exception):
+        """Tell the channel why messages are not relayed. """
+        import time
+
+        now = time.monotonic()
+        if now - self._perm_warns.get(channel.id, 0.0) < 600:
+            return
+        self._perm_warns[channel.id] = now
+        logger.warning(
+            f"[{self.connection_id}] Missing MANAGE_WEBHOOKS in channel "
+            f"{channel.id}: {exc}"
+        )
+        try:
+            await channel.send(
+                "!! **swald** cannot relay messages from other platforms here: "
+                "I need the **Manage Webhooks** permission in this channel. "
+                "Ask a server admin to grant it."
+            )
+        except Exception:
+            pass
+
     async def send_message(self, room_id: str, message, reply_to: str | None = None) -> str | None:
         channel = await self._resolve_channel(room_id)
         if not channel:
@@ -272,7 +305,12 @@ class SpacebarProtocol(CommandHandler):
             channel = channel.parent
         if channel is None:
             raise ValueError(f"Parent channel of thread {room_id} not found")
-        webhook = await self._get_webhook(channel)
+        try:
+            webhook = await self._get_webhook(channel)
+        except discord.HTTPException as e:
+            if getattr(e, "code", None) == 50013 or getattr(e, "status", None) == 403:
+                await self._warn_webhook_perm(channel, e)
+            raise
 
         files = []
         extra_content_parts = []
