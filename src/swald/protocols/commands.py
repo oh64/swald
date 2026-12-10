@@ -1,4 +1,5 @@
 import logging
+import re
 
 from swald.protocol_process import send_command
 
@@ -132,22 +133,22 @@ class CommandHandler:
             return True
 
         if cmd == "add":
-            code = await self._cmd_add(room_id)
-            if code:
+            result = await self._cmd_add(room_id)
+            if result and re.fullmatch(r"[A-Z0-9]{8}", result):
                 sent = await self._send_dm(
                     message.author,
-                    f"Your bridge code: `{code}`\n"
-                    f"Use `{self.command_prefix}join {code}` on the other channel.",
+                    f"Your bridge code: `{result}`\n"
+                    f"Use `{self.command_prefix}join {result}` on the other channel.",
                 )
                 if sent:
                     await self._send_response(message, "Code sent via DM!")
                 else:
                     await self._send_response(
                         message,
-                        f"I can't send you a DM. Here's your code: `{code}`"
+                        f"I can't send you a DM. Here's your code: `{result}`"
                     )
             else:
-                await self._send_response(message, code)
+                await self._send_response(message, result)
             return True
 
         if cmd == "join":
