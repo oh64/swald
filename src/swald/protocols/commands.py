@@ -18,7 +18,7 @@ class CommandHandler:
             f"`{p}list` - List bridges for this channel\n"
             f"`{p}leave` - Leave the bridge for this channel\n"
             f"`{p}autolink` - Auto-link channels by name across platforms\n"
-            f"`{p}confirm` - Confirm pending action\n"
+            f"`{p}confirm [1-5 9]` - Confirm all or a selection of a pending action\n"
             f"`{p}cancel` - Cancel pending action\n"
             f"`{p}help` - Show this help"
         )
@@ -53,9 +53,9 @@ class CommandHandler:
             self.to_bridge, "autolink", self.connection_id, room_id
         )
 
-    async def _cmd_confirm(self, room_id: str) -> str:
+    async def _cmd_confirm(self, room_id: str, args: list[str] | None = None) -> str:
         return await send_command(
-            self.to_bridge, "confirm", self.connection_id, room_id
+            self.to_bridge, "confirm", self.connection_id, room_id, args or []
         )
 
     async def _cmd_cancel(self, room_id: str) -> str:
@@ -176,7 +176,7 @@ class CommandHandler:
             return True
 
         if cmd == "confirm":
-            result = await self._cmd_confirm(room_id)
+            result = await self._cmd_confirm(room_id, args[1:])
             if result:
                 await self._send_response(message, result)
             return True

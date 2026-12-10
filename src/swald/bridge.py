@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import multiprocessing
+import re
 import time
 import uuid
 
@@ -618,6 +619,36 @@ class Bridge:
             )
             return []
 
+    async def _room_labels(
+        self, conn_ids: list[str]
+    ) -> dict[str, dict[str, str]]:
+        """connection_id -> room_id -> readable label (`#name`) """
+        async def fetch(conn_id: str):
+            return conn_id, await self._request_list_channels(conn_id)
+
+        fetched = await asyncio.gather(*(fetch(c) for c in conn_ids))
+        labels: dict[str, dict[str, str]] = {}
+        for conn_id, channels in fetched:
+            by_name: dict[str, int] = {}
+            for ch in channels:
+                by_name[ch.name] = by_name.get(ch.name, 0) + 1
+            mapping: dict[str, str] = {}
+            for ch in channels:
+                label = f"`#{ch.name}`"
+                if by_name[ch.name] > 1:
+                    label += f" (`…{ch.id[-4:]}`)"
+                mapping[ch.id] = label
+            labels[conn_id] = mapping
+        return labels
+
+    def _fmt_room(
+        self, conn_id: str, room_id: str, labels: dict[str, dict[str, str]]
+    ) -> str:
+        label = labels.get(conn_id, {}).get(room_id)
+        if label:
+            return f"{conn_id}: {label}"
+        return f"`{conn_id}:{room_id}`"
+
     async def _autolink(self, conn_id: str, bridge_id: str) -> str:
         connections = await self.database.get_bridge_connections(bridge_id)
 
@@ -664,22 +695,81 @@ class Bridge:
 
         self._pending_autolinks[bridge_id] = proposed
 
+        conn_ids = sorted({c for _, ca, ra, cb, rb in proposed for c in (ca, cb)})
+        labels = await self._room_labels(conn_ids)
+
+        parent: dict[tuple[str, str], tuple[str, str]] = {}
+
+        def find(x: tuple[str, str]) -> tuple[str, str]:
+            parent.setdefault(x, x)
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for _, ca, ra, cb, rb in proposed:
+            ra_, rb_ = find((ca, ra)), find((cb, rb))
+            if ra_ != rb_:
+                parent[rb_] = ra_
+
+        groups: dict[tuple[str, str], list[int]] = {}
+        for idx, (_, ca, ra, cb, rb) in enumerate(proposed):
+            groups.setdefault(find((ca, ra)), []).append(idx)
+
         lines = []
-        for i, (bid, ca, ra, cb, rb) in enumerate(proposed):
-            lines.append(
-                f"  {i + 1}. `{ca}:{ra}` <-> `{cb}:{rb}`"
-            )
+        bridge_no = 0
+        for root in sorted(groups, key=lambda r: min(groups[r])):
+            bridge_no += 1
+            lines.append(f"\n**Bridge #{bridge_no}**")
+            for idx in groups[root]:
+                _, ca, ra, cb, rb = proposed[idx]
+                lines.append(
+                    f"  {idx + 1}. {self._fmt_room(ca, ra, labels)}"
+                    f" <-> {self._fmt_room(cb, rb, labels)}"
+                )
 
         return (
             f"**{len(proposed)} channel(s) to link:**\n"
             + "\n".join(lines)
-            + f"\n\nRun `{self.prefix}confirm` to create the links, or `{self.prefix}cancel` to abort."
+            + "\n\nRun"
+            + f" `{self.prefix}confirm` to link all,"
+            + f" `{self.prefix}confirm 1-5 9` to link a selection,"
+            + f" or `{self.prefix}cancel` to abort."
         )
 
-    async def _confirm_autolink(self, bridge_id: str) -> str:
-        proposed = self._pending_autolinks.pop(bridge_id, None)
-        if not proposed:
+    async def _confirm_autolink(
+        self, bridge_id: str, selection: str | None = None
+    ) -> str:
+        pending = self._pending_autolinks.get(bridge_id)
+        if not pending:
             return "No pending autolink to confirm."
+
+        if selection:
+            n = len(pending)
+            selected: set[int] = set()
+            for token in selection.split():
+                m = re.fullmatch(r"(\d+)-(\d+)", token)
+                if m:
+                    lo, hi = int(m.group(1)), int(m.group(2))
+                    if lo > hi:
+                        lo, hi = hi, lo
+                    if lo < 1 or hi > n:
+                        return f"Invalid selection `{token}`: pick numbers between 1 and {n}."
+                    selected.update(range(lo - 1, hi))
+                elif token.isdigit():
+                    i = int(token)
+                    if not 1 <= i <= n:
+                        return f"Invalid selection `{token}`: pick numbers between 1 and {n}."
+                    selected.add(i - 1)
+                else:
+                    return f"Invalid selection token `{token}`: use numbers or ranges like `1-5`."
+            if not selected:
+                return "Nothing selected."
+            proposed = [p for i, p in enumerate(pending) if i in selected]
+        else:
+            proposed = pending
+
+        self._pending_autolinks.pop(bridge_id, None)
 
         created = 0
         async with self.database.transaction():
@@ -730,11 +820,19 @@ class Bridge:
             if not bridges:
                 result = "This channel is not in any bridge."
             else:
+                all_connections: dict[str, str] = {}
+                for bridge_id in bridges:
+                    connections = await self.database.get_bridge_connections(bridge_id)
+                    for cid, rid in connections.items():
+                        all_connections[cid] = rid
+                labels = await self._room_labels(list(all_connections.keys()))
+
                 lines = []
                 for bridge_id in bridges:
                     connections = await self.database.get_bridge_connections(bridge_id)
                     members = "\n".join(
-                        f"  - `{cid}:{rid}`" for cid, rid in connections.items()
+                        f"  - {self._fmt_room(cid, rid, labels)}"
+                        for cid, rid in connections.items()
                     )
                     lines.append(f"**{bridge_id}**:\n{members}")
                 result = "\n".join(lines)
@@ -820,7 +918,8 @@ class Bridge:
                 result = "This channel is not in any bridge."
             else:
                 bridge_id = bridges[0]
-                result = await self._confirm_autolink(bridge_id)
+                selection = " ".join(event.args) if event.args else None
+                result = await self._confirm_autolink(bridge_id, selection)
 
         elif cmd == "cancel":
             bridges = await self.database.get_matching_bridges(conn_id, room_id)
